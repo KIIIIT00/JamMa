@@ -140,7 +140,7 @@ def estimate_lo_pose(kpts0, kpts1, K0, K1, thresh, conf=0.99999):
         M = Pose.from_Rt(torch.tensor(M.R), torch.tensor(M.t)) # .to(pts0)
         # print(M)
     else:
-        M = Pose.from_4x4mat(torch.eye(4).numpy()) # .to(pts0)
+        M = Pose.from_4x4mat(torch.eye(4).float().numpy()) # .to(pts0)
         # print(M)
 
     estimation = {
@@ -166,12 +166,13 @@ def compute_pose_errors(data, config):
     RANSAC = config.TRAINER.POSE_ESTIMATION_METHOD
     data.update({'R_errs': [], 't_errs': [], 'inliers': []})
 
+    # [FIX] Cast BFloat16 tensors to Float32 before converting to NumPy
     m_bids = data['m_bids'].cpu().numpy()
-    pts0 = data['mkpts0_f'].cpu().numpy()
-    pts1 = data['mkpts1_f'].cpu().numpy()
-    K0 = data['K0'].cpu().numpy()
-    K1 = data['K1'].cpu().numpy()
-    T_0to1 = data['T_0to1'].cpu().numpy()
+    pts0 = data['mkpts0_f'].float().cpu().numpy()
+    pts1 = data['mkpts1_f'].float().cpu().numpy()
+    K0 = data['K0'].float().cpu().numpy()
+    K1 = data['K1'].float().cpu().numpy()
+    T_0to1 = data['T_0to1'].float().cpu().numpy()
 
     for bs in range(K0.shape[0]):
         mask = m_bids == bs
@@ -464,10 +465,11 @@ def compute_homography_error(data):
     
     data.update({'H_errs': [], 'H_est_success': []})
     
+    # [FIX] Cast BFloat16 to Float32 before converting to NumPy
     m_bids = data['m_bids'].cpu().numpy()
-    pts0 = data['mkpts0_f'].cpu().numpy()
-    pts1 = data['mkpts1_f'].cpu().numpy()
-    H_gt = data['H_0to1'].cpu().numpy()
+    pts0 = data['mkpts0_f'].float().cpu().numpy()
+    pts1 = data['mkpts1_f'].float().cpu().numpy()
+    H_gt = data['H_0to1'].float().cpu().numpy()
     
     h, w = data['image0'].shape[-2:]
     corners = np.array([[0, 0], [w-1, 0], [w-1, h-1], [0, h-1]], dtype=np.float32)
@@ -561,5 +563,6 @@ def aggregate_metrics_hpatches(metrics):
         'mean_corner_error': valid_errs.mean(),
         'median_corner_error': np.median(valid_errs),
         'estimation_success_rate': H_success.mean()
-    }
+    } 
+
 

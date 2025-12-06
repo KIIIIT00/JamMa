@@ -18,7 +18,7 @@ cfg.DATASET.MGDPT_IMG_PAD = True  # pad img to square with size = MGDPT_IMG_RESI
 cfg.DATASET.MGDPT_DEPTH_PAD = True  # pad depthmap to square with size = 2000
 # 368 scenes in total for MegaDepth
 # (with difficulty balanced (further split each scene to 3 sub-scenes))
-cfg.TRAINER.N_SAMPLES_PER_SUBSET = 100
+cfg.TRAINER.N_SAMPLES_PER_SUBSET = 25
 
 cfg.DATASET.MGDPT_IMG_RESIZE = 160  # for training on 11GB mem GPUs
 cfg.DATASET.CORR_TH = 5

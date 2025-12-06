@@ -569,7 +569,12 @@ class MultiHeadMambaBlock(nn.Module):
             residual = residual.to(mixer_device)
         
         # Process through Mamba
-        hidden_states = self.mixer(hidden_states, inference_params=inference_params)
+        # [FIX] Force Float32 and disable autocast for Mamba mixer to prevent BFloat16 error
+        with torch.cuda.amp.autocast(enabled=False):
+            if hidden_states.dtype != torch.float32:
+                hidden_states = hidden_states.float()
+            hidden_states = self.mixer(hidden_states, inference_params=inference_params)
+            
         hidden_states = self.drop_path(hidden_states)
         
         # Split into dual heads
@@ -742,8 +747,12 @@ class MultiHeadMambaBlock(nn.Module):
         if self.residual_in_fp32:
             residual = residual.to(torch.float32)
         
-        # Mamba processing
-        hidden_states = self.mixer(hidden_states, inference_params=inference_params)
+        # [FIX] Mamba processing with Autocast DISABLED and forced float32
+        with torch.cuda.amp.autocast(enabled=False):
+            if hidden_states.dtype != torch.float32:
+                hidden_states = hidden_states.float()
+            hidden_states = self.mixer(hidden_states, inference_params=inference_params)
+            
         hidden_states = self.drop_path(hidden_states)
         
         # Split into two heads
@@ -894,7 +903,12 @@ class DualStreamMambaBlock(nn.Module):
             residual_match = residual_match.to(mixer_device)
         
         # Process through Mamba (matching)
-        y_match = self.mixer_match(x_match, inference_params=None)
+        # [FIX] Force Float32 and disable autocast
+        with torch.cuda.amp.autocast(enabled=False):
+            if x_match.dtype != torch.float32:
+                x_match = x_match.float()
+            y_match = self.mixer_match(x_match, inference_params=None)
+            
         y_match = self.drop_path(y_match)
         y_match = residual_match + y_match
         
@@ -919,7 +933,12 @@ class DualStreamMambaBlock(nn.Module):
                 residual_geom = residual_geom.to(mixer_geom_device)
             
             # Process through Mamba (geometric)
-            y_geom = self.mixer_geom(x_geom, inference_params=None)
+            # [FIX] Force Float32 and disable autocast
+            with torch.cuda.amp.autocast(enabled=False):
+                if x_geom.dtype != torch.float32:
+                    x_geom = x_geom.float()
+                y_geom = self.mixer_geom(x_geom, inference_params=None)
+                
             y_geom = self.drop_path(y_geom)
             y_geom = residual_geom + y_geom
         else:

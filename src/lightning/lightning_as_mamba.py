@@ -47,6 +47,9 @@ from src.utils.comm import gather, all_gather
 from src.utils.misc import lower_config, flattenList
 from src.utils.profiler import PassThroughProfiler
 from src.utils.plotting import make_matching_figures
+# [FIX] Import Loggers for type checking
+from pytorch_lightning.loggers import TensorBoardLogger, WandbLogger
+
 try:
     from src.utils.plotting import (
         make_flow_visualization,
@@ -165,6 +168,11 @@ class PL_ASMamba(pl.LightningModule):
         self.gradient_hooks = []
         self._setup_gradient_hooks()
 
+        # [FIX] Initialize output storage for PL 2.0
+        self.training_step_outputs = []
+        self.validation_step_outputs = []
+        self.test_step_outputs = []
+
         logger.warning("="*80)
         logger.warning("WARNING: Attaching detailed memory profiling hooks.")
         logger.warning("This will generate a large amount of logs and slow down training.")
@@ -203,45 +211,28 @@ class PL_ASMamba(pl.LightningModule):
     def _build_model(self, config):
         """
         Build AS-Mamba model components.
-        
-        Architecture:
-        Input -> Backbone -> AS-Mamba Blocks -> Matching Head -> Output
-                              ↓
-                         Flow Predictor
-                              ↓
-                      Adaptive Span Computer
         """
-        # Feature extraction backbone
-        # Support multiple backbone types (ConvNeXt, ResNet, etc.)
         self.backbone = CovNextV2_nano()
-        
-        # AS-Mamba matcher with hierarchical blocks
         self.matcher = AS_Mamba(
             config=config['as_mamba'],
             profiler=self.profiler
         )
         logger.info(f"AS-Mamba blocks: {config['as_mamba']['n_blocks']}")
-        
-        # Loss function with flow supervision
         self.loss = ASMambaLoss(config)
         logger.info("Loss components: flow, coarse, fine, epipolar, multiscale")
         
     def _load_pretrained(self, pretrained_ckpt):
         """Load pretrained checkpoint with flexible loading."""
         if pretrained_ckpt == 'official':
-            # TODO: Update URL when official weights are released
             logger.warning("Official AS-Mamba weights not yet available")
             return
         
         try:
             state_dict = torch.load(pretrained_ckpt, map_location='cpu')['state_dict']
-            
-            # Try strict loading first
             try:
                 self.load_state_dict(state_dict, strict=True)
                 logger.info(f"Loaded pretrained checkpoint: {pretrained_ckpt} (strict)")
             except RuntimeError as e:
-                # Fall back to non-strict loading
                 logger.warning(f"Strict loading failed: {e}")
                 missing, unexpected = self.load_state_dict(state_dict, strict=False)
                 logger.info(f"Loaded with missing keys: {len(missing)}, "
@@ -249,58 +240,10 @@ class PL_ASMamba(pl.LightningModule):
         except Exception as e:
             logger.error(f"Failed to load checkpoint {pretrained_ckpt}: {e}")
     
-    # def _setup_gradient_hooks(self):
-    #     """Setup hooks to monitor gradients"""
-    #     try:
-    #         logger.info("[Gradient Check] Setting up gradient hooks for debugging...")
-            
-    #         # monitor parameters
-    #         check_list = {}
-            
-    #         first_block = self.matcher.as_mamba_blocks[0]
-            
-    #         # JointMambaMultiHead -> layers[0] (MambaBlock) -> mixer
-    #         global_mamba_mixer = first_block.global_mamba.layers[0].mixer
-    #         check_list["Block[0]_GlobalMamba_mixer.in_proj.weight"] = global_mamba_mixer.in_proj.weight
-            
-    #         init_geom_mixer = self.matcher.mamba_initializer.layers[0].mixer
-    #         check_list["Initializer_GeomMixer.in_proj.weight"] = init_geom_mixer.in_proj.weight
-            
-    #         fine_enc_layer = self.matcher.fine_enc[0].mlp1[0] 
-    #         check_list["FineEnc_MLP[0].weight"] = fine_enc_layer.weight
-            
-    #         flow_pred_layer = first_block.flow_predictor.flow_head
-    #         check_list["Block[0]_FlowHead.weight"] = flow_pred_layer.weight
-            
-    #         try:
-    #             local_mamba_mixer = self.matcher.as_mamba_blocks[0].local_mamba.mamba_blocks['span_15'][0].mixer_match
-    #             check_list["Block[0]_LocalMamba_mixer_match.in_proj.weight"] = local_mamba_mixer.in_proj.weight
-                
-    #             coarse_proj = self.matcher.coarse_matching.final_proj
-    #             check_list["CoarseMatching_final_proj.weight"] = coarse_proj.weight
-            
-    #         except AttributeError as e:
-    #             logger.error(f"[Gradient Check] Attribute error during hook setup (new checks): {e}")
-    #             logger.error("Hint: Check if LocalMamba or CoarseMatching architecture has changed.")
-
-    #         for name, param in check_list.items():
-    #             if param.requires_grad:
-    #                 self.gradient_hooks.append((name, param))
-    #             else:
-    #                 logger.warning(f"[Gradient Check] Parameter {name} does not require grad(requires_grad = False).")
-    #         logger.warning(f"[Gradient Check] Total {len(self.gradient_hooks)} parameters are hooked for gradient monitoring.")
-
-    #     except AttributeError as e:
-    #         logger.error(f"[Gradient Check] Attribute error during hook setup: {e}")
-    #         logger.error("Hint: Check if the model architecture has changed and the specified layers exist.")
-    #     except Exception as e:
-    #         logger.error(f"[Gradient Check] Failed to setup gradient hooks: {e}")
     def _setup_gradient_hooks(self):
         """Setup hooks to monitor gradients"""
         try:
             logger.info("[Gradient Check] Setting up gradient hooks for debugging...")
-            
-            # monitor parameters
             check_list = {}
             
             if not hasattr(self.matcher, 'as_mamba_blocks') or len(self.matcher.as_mamba_blocks) == 0:
@@ -308,8 +251,6 @@ class PL_ASMamba(pl.LightningModule):
                 return
 
             first_block = self.matcher.as_mamba_blocks[0]
-            
-            # JointMambaMultiHead -> layers[0] (MambaBlock) -> mixer
             global_mamba_mixer = first_block.global_mamba.layers[0].mixer
             check_list["Block[0]_GlobalMamba_mixer.in_proj.weight"] = global_mamba_mixer.in_proj.weight
             
@@ -323,10 +264,8 @@ class PL_ASMamba(pl.LightningModule):
             check_list["Block[0]_FlowHead.weight"] = flow_pred_layer.weight
             
             try:
-                local_mamba_block_0 = self.matcher.as_mamba_blocks[0].local_mamba.mamba_blocks[0]
-                
-                local_mamba_mixer = local_mamba_block_0.mixer_match 
-                check_list["Block[0]_LocalMamba_mixer_match.in_proj.weight"] = local_mamba_mixer.in_proj.weight
+                local_mamba_block_0 = self.matcher.as_mamba_blocks[0].local_mamba.mamba_blocks_h_fwd[0].mixer_match
+                check_list["Block[0]_LocalMamba_mixer_match.in_proj.weight"] = local_mamba_block_0.in_proj.weight
                 
                 coarse_proj = self.matcher.coarse_matching.final_proj
                 check_list["CoarseMatching_final_proj.weight"] = coarse_proj.weight
@@ -351,20 +290,14 @@ class PL_ASMamba(pl.LightningModule):
     def on_after_backward(self):
         """backward() check gradients for hooked parameters"""
         if self.trainer.global_rank == 0 and (self.global_step == 0 or self.global_step % 100 == 0):
-            
             try:
                 grad_memory_bytes = sum(p.grad.element_size() * p.grad.nelement() 
                                     for p in self.parameters() if p.grad is not None)
-                
                 grad_memory_gb = grad_memory_bytes / 1024**3
-                
                 logger.info(f"  - Gradient Memory: {grad_memory_gb:.3f} GB")
-                
                 self.log("memory/grad_mem_gb", grad_memory_gb, on_step=True, on_epoch=False, prog_bar=True)
-
             except Exception as e:
                 logger.warning(f"Failed to calculate gradient memory: {e}")
-
 
             if not self.gradient_hooks:
                 return
@@ -382,7 +315,6 @@ class PL_ASMamba(pl.LightningModule):
                     grad_norm = param.grad.norm().item()
                     logger.info(f"  - {name}: grad norm = {grad_norm:.6f}")
             
-            
             if all_ok:
                 logger.info("  All monitored gradients are valid.")
             else:
@@ -394,43 +326,10 @@ class PL_ASMamba(pl.LightningModule):
         scheduler = build_scheduler(self.config, optimizer)
         return [optimizer], [scheduler]
     
-    # def optimizer_step(
-    #     self, epoch, batch_idx, optimizer, optimizer_idx,
-    #     optimizer_closure, on_tpu, using_native_amp, using_lbfgs
-    # ):
-    #     """
-    #     Custom optimizer step with warmup.
-        
-    #     AS-Mamba benefits from gradual warmup due to:
-    #     - Flow predictor initialization
-    #     - Multi-scale feature alignment
-    #     - Adaptive span learning stability
-    #     """
-    #     warmup_step = self.config.TRAINER.WARMUP_STEP
-        
-    #     if self.trainer.global_step < warmup_step:
-    #         if self.config.TRAINER.WARMUP_TYPE == 'linear':
-    #             base_lr = self.config.TRAINER.WARMUP_RATIO * self.config.TRAINER.TRUE_LR
-    #             lr = base_lr + \
-    #                  (self.trainer.global_step / warmup_step) * \
-    #                  abs(self.config.TRAINER.TRUE_LR - base_lr)
-    #             for pg in optimizer.param_groups:
-    #                 pg['lr'] = lr
-    #         elif self.config.TRAINER.WARMUP_TYPE == 'constant':
-    #             for pg in optimizer.param_groups:
-    #                 pg['lr'] = self.config.TRAINER.WARMUP_RATIO * self.config.TRAINER.TRUE_LR
-    #         else:
-    #             raise ValueError(f'Unknown warmup type: {self.config.TRAINER.WARMUP_TYPE}')
-        
-    #     # Update parameters
-    #     optimizer.step(closure=optimizer_closure)
-    #     optimizer.zero_grad()
-    def on_before_optimizer_step(self, optimizer, optimizer_idx):
+    def on_before_optimizer_step(self, optimizer, optimizer_idx=None):
         """
         Called before optimizer.step() to manually handle LR warmup.
-        This replaces the deprecated optimizer_step override.
         """
-        # AS-Mamba benefits from gradual warmup
         warmup_step = self.config.TRAINER.WARMUP_STEP
 
         if self.trainer.global_step < warmup_step:
@@ -450,30 +349,12 @@ class PL_ASMamba(pl.LightningModule):
     def _trainval_inference(self, batch, mode='train'):
         """
         Shared inference logic for training and validation.
-        
-        Pipeline:
-        1. Compute supervision (coarse, fine, flow)
-        2. Extract features with backbone
-        3. Process through AS-Mamba blocks
-        4. Compute losses
-        
-        Args:
-            batch: Data batch
-            mode: 'train' or 'val'
         """
         # 1. Compute coarse-level supervision
-        # print(f"DEBUG: Starting coarse supervision computation...")
-        # print(f"DEBUG: Batch keys: {list(batch.keys())}")
-        # print(f"DEBUG: Batch hw0_c: {batch['hw0_c']}, hw1_c: {batch['hw1_c']}")
         with self.profiler.profile("Compute coarse supervision"):
             compute_supervision_coarse(batch, self.config)
-        # print(f"DEBUG: Completed coarse supervision computation.")
-        # print(f"DEBUG: Batch keys after coarse supervision: {list(batch.keys())}")
-        # print(f"DEBUG: Batch conf_matrix_gt shape: {batch['conf_matrix_gt'].shape}")
-        # print(f"DEBUG: Batch hw0_c: {batch['hw0_c']}, hw1_c: {batch['hw1_c']}")
         
         # 2. CRITICAL: Compute flow supervision for AS-Mamba
-        # This is unique to AS-Mamba - flow ground truth needed for adaptive spans
         with self.profiler.profile("Compute flow supervision"):
             compute_supervision_flow(batch, self.config)
         
@@ -485,20 +366,9 @@ class PL_ASMamba(pl.LightningModule):
             ):
                 self.backbone(batch)
         
-        # 2025-10-28 Debug NaN check after backbone
-        # logger.debug(f"batch keys after Backbone: {list(batch.keys())}")
-        # logger.debug("Checking for NaNs after Backbone...")
-
-        # if not torch.isfinite(batch['feat_c']).all() or not torch.isfinite(batch['feat_f']).all():
-        #     logger.error("[NaN DETECTED] At Step 1: Backbone output (feat_c or feat_f) contains NaN/Inf.")
-        #     logger.error(f"  - feat_c has NaN: {torch.isnan(batch['feat_c']).any()}")
-        #     logger.error(f"  - feat_f has NaN: {torch.isnan(batch['feat_f']).any()}")
-        #     raise RuntimeError("NaN/Inf detected after Backbone.")
-        
         # 4. AS-Mamba processing
-        # This includes: flow prediction -> adaptive spans -> hierarchical Mamba
         if mode == 'train':
-            batch['global_step'] = self.global_step  # For logging in AS-Mamba
+            batch['global_step'] = self.global_step
         with self.profiler.profile("AS-Mamba Matcher"):
             with torch.autocast(
                 enabled=self.config.AS_MAMBA.MP,
@@ -530,20 +400,13 @@ class PL_ASMamba(pl.LightningModule):
     def _compute_metrics(self, batch, compute_f1_score=False):
         """
         Compute evaluation metrics.
-        
-        Args:
-            batch: Data batch with predictions
-            compute_f1_score: Whether to compute F1 (only for validation)
-        
-        Returns:
-            Dictionary with metrics
         """
         with self.profiler.profile("Compute metrics"):
-            # F1 score (precision/recall for matches)
+            # F1 score
             if compute_f1_score:
                 compute_f1(batch)
             
-            # Epipolar errors for each match
+            # Epipolar errors
             compute_symmetrical_epipolar_errors(batch)
             
             # Pose estimation errors
@@ -557,8 +420,9 @@ class PL_ASMamba(pl.LightningModule):
                 'identifiers': [
                     '#'.join(rel_pair_names[b]) for b in range(bs)
                 ],
+                # [FIX] Explicit float cast before numpy conversion
                 'epi_errs': [
-                    batch['epi_errs'][batch['m_bids'] == b].cpu().numpy()
+                    batch['epi_errs'][batch['m_bids'] == b].float().cpu().numpy()
                     for b in range(bs)
                 ],
                 'R_errs': batch['R_errs'],
@@ -566,7 +430,7 @@ class PL_ASMamba(pl.LightningModule):
                 'inliers': batch['inliers']
             }
             
-            # Add F1 metrics if computed
+            # Add F1 metrics
             if compute_f1_score:
                 metrics.update({
                     'precision': batch['precision'],
@@ -574,7 +438,7 @@ class PL_ASMamba(pl.LightningModule):
                     'f1_score': batch['f1_score']
                 })
             
-            # AS-Mamba specific: track flow prediction quality
+            # AS-Mamba specific metrics
             if 'flow_errors' in batch:
                 metrics['flow_errors'] = batch['flow_errors']
             
@@ -597,72 +461,50 @@ class PL_ASMamba(pl.LightningModule):
             logger.info(f"  - Allocated: {allocated:.2f} GB")
             logger.info(f"  - Reserved: {reserved:.2f} GB")
             logger.info(f"  - Max Allocated: {max_allocated:.2f} GB")
-            
-            # メモリ効率の指標
             efficiency = (allocated / reserved * 100) if reserved > 0 else 0
             logger.info(f"  - Memory Efficiency: {efficiency:.1f}%")
             
         self._trainval_inference(batch, mode='train')
         
         # Logging
-        if self.trainer.global_rank == 0 and \
-           self.global_step % self.trainer.log_every_n_steps == 0:
-            
-            # Log total loss
-            self.logger.experiment.add_scalar(
-                'train/loss', batch['loss'], self.global_step
-            )
-            
-            # Log individual loss components
-            for loss_name, loss_value in batch['loss_scalars'].items():
-                self.logger.experiment.add_scalar(
-                    f'train/{loss_name}', loss_value, self.global_step
-                )
-            
-            # AS-Mamba specific: log flow prediction quality
-            if 'predict_flow' in batch:
-                # Average flow magnitude across blocks
-                flow_list = batch['predict_flow']
-                for block_idx, (flow_0to1, flow_1to0) in enumerate(flow_list):
-                    avg_flow_mag = torch.sqrt(
-                        flow_0to1[..., :2].pow(2).sum(-1)
-                    ).mean()
-                    self.logger.experiment.add_scalar(
-                        f'train/flow_magnitude_block{block_idx}',
-                        avg_flow_mag,
-                        self.global_step
-                    )
-                    
-                    # Log uncertainty
-                    avg_uncertainty = flow_0to1[..., 2:].mean()
-                    self.logger.experiment.add_scalar(
-                        f'train/flow_uncertainty_block{block_idx}',
-                        avg_uncertainty,
-                        self.global_step
-                    )
-            
-            # Log adaptive span statistics
-            if 'adaptive_spans' in batch:
-                spans_x, spans_y = batch['adaptive_spans']
-                self.logger.experiment.add_scalar(
-                    'train/avg_span_x', spans_x.float().mean(), self.global_step
-                )
-                self.logger.experiment.add_scalar(
-                    'train/avg_span_y', spans_y.float().mean(), self.global_step
-                )
+        # [FIX] 'train/loss' is already in loss_scalars['loss'], so we skip explicit logging here
+        # self.log('train/loss', batch['loss'], on_step=True, on_epoch=False, prog_bar=True, logger=True)
         
-        return {'loss': batch['loss']}
+        for loss_name, loss_value in batch['loss_scalars'].items():
+            # Log all scalars including 'loss' (total loss)
+            self.log(f'train/{loss_name}', loss_value, on_step=True, on_epoch=False, logger=True)
+        
+        if 'predict_flow' in batch:
+            flow_list = batch['predict_flow']
+            for block_idx, (flow_0to1, flow_1to0) in enumerate(flow_list):
+                avg_flow_mag = torch.sqrt(flow_0to1[..., :2].pow(2).sum(-1)).mean()
+                self.log(f'train/flow_magnitude_block{block_idx}', avg_flow_mag, on_step=True, on_epoch=False, logger=True)
+                
+                avg_uncertainty = flow_0to1[..., 2:].mean()
+                self.log(f'train/flow_uncertainty_block{block_idx}', avg_uncertainty, on_step=True, on_epoch=False, logger=True)
+        
+        if 'adaptive_spans' in batch:
+            spans_x, spans_y = batch['adaptive_spans']
+            self.log('train/avg_span_x', spans_x.float().mean(), on_step=True, on_epoch=False, logger=True)
+            self.log('train/avg_span_y', spans_y.float().mean(), on_step=True, on_epoch=False, logger=True)
+        
+        output = {'loss': batch['loss']}
+        # [FIX] Accumulate outputs for PL 2.0
+        # DETACH to prevent memory leak!
+        self.training_step_outputs.append({'loss': batch['loss'].detach()}) 
+        return output
     
-    def training_epoch_end(self, outputs):
+    def on_train_epoch_end(self):
         """Aggregate training metrics at epoch end."""
+        outputs = self.training_step_outputs
+        if not outputs:
+            return
+            
         avg_loss = torch.stack([x['loss'] for x in outputs]).mean()
+        self.log('train/avg_loss_on_epoch', avg_loss, on_step=False, on_epoch=True, logger=True)
         
-        if self.trainer.global_rank == 0:
-            self.logger.experiment.add_scalar(
-                'train/avg_loss_on_epoch',
-                avg_loss,
-                global_step=self.current_epoch
-            )
+        # [FIX] Clear memory
+        self.training_step_outputs.clear()
     
     def validation_step(self, batch, batch_idx):
         """Validation step with visualization."""
@@ -697,61 +539,62 @@ class PL_ASMamba(pl.LightningModule):
                 fig_object = matching_figs_dict[mode][0] 
                 if fig_object is not None: 
                     figures[mode] = [fig_object]
-                    print(f"DEBUG: Type from make_matching_figures: {type(fig_object)}")
-            # Standard matching visualization
-            # figures[self.config.TRAINER.PLOT_MODE] = [
-            #     make_matching_figures(
-            #         batch,
-            #         self.config.TRAINER.PLOT_MODE
-            #     )
-            # ]
+                    # print(f"DEBUG: Type from make_matching_figures: {type(fig_object)}")
             
-            # AS-Mamba specific: Flow visualization
             if HAS_ASMAMBA_VIZ and 'predict_flow' in batch and len(batch['predict_flow']) > 0:
                 flow_fig = make_flow_visualization(
                     batch,
                     block_idx=-1  # Last block
                 )
-                # print(f"DEBUG: Type from make_flow_visualization: {type(flow_fig)}")
                 figures['flow'] = [flow_fig]
             
-            # AS-Mamba specific: Adaptive span visualization
             if HAS_ASMAMBA_VIZ and 'adaptive_spans' in batch:
                 span_fig = make_adaptive_span_visualization(
                     batch
                 )
-                # print(f"DEBUG: Type from make_adaptive_span_visualization: {type(span_fig)}")
                 figures['adaptive_spans'] = [span_fig]
         
-        # print(f"DEBUG VAL_STEP (batch {batch_idx}): Final figures dict being returned: {figures}")
-        return {
+        # [FIX] Detach scalars to prevent VRAM leak
+        loss_scalars_detached = {k: v.detach() for k, v in batch['loss_scalars'].items()}
+
+        output = {
             **ret_dict,
-            'loss_scalars': batch['loss_scalars'],
+            'loss_scalars': loss_scalars_detached,
             'figures': figures
         }
+        # [FIX] Accumulate outputs for PL 2.0
+        self.validation_step_outputs.append(output)
+        return output
     
-    def validation_epoch_end(self, outputs):
+    def on_validation_epoch_end(self):
         """Aggregate validation metrics and log to tensorboard."""
-        # Handle multiple validation sets
-        multi_outputs = [outputs] if not isinstance(outputs[0], (list, tuple)) else outputs
+        # [FIX] Use accumulated outputs
+        outputs = self.validation_step_outputs
+        if not outputs:
+            return
+
+        # Handle multiple validation sets logic if needed, but here we treat as one list
+        # Assuming single validation set for now based on previous code structure
+        multi_outputs = [outputs]
         multi_val_metrics = defaultdict(list)
         
-        for valset_idx, outputs in enumerate(multi_outputs):
+        for valset_idx, outputs_set in enumerate(multi_outputs):
             # Current epoch (handle sanity check)
             cur_epoch = self.trainer.current_epoch
-            if not self.trainer.resume_from_checkpoint and \
-               self.trainer.running_sanity_check:
+            # [FIX] Updated properties for PL 2.0
+            if not self.trainer.ckpt_path and \
+               self.trainer.sanity_checking:
                 cur_epoch = -1
             
             # 1. Aggregate loss scalars
-            _loss_scalars = [o['loss_scalars'] for o in outputs]
+            _loss_scalars = [o['loss_scalars'] for o in outputs_set]
             loss_scalars = {
                 k: flattenList(all_gather([_ls[k] for _ls in _loss_scalars]))
                 for k in _loss_scalars[0]
             }
             
             # 2. Aggregate metrics
-            _metrics = [o['metrics'] for o in outputs]
+            _metrics = [o['metrics'] for o in outputs_set]
             metrics = {
                 k: flattenList(all_gather(flattenList([_me[k] for _me in _metrics])))
                 for k in _metrics[0]
@@ -770,61 +613,42 @@ class PL_ASMamba(pl.LightningModule):
                     val_metrics_4tb[f'auc@{thr}']
                 )
             
+            # [FIX] Log scalars using self.log
+            for k, v in loss_scalars.items():
+                mean_v = torch.stack(v).mean()
+                self.log(f'val_{valset_idx}/avg_{k}', mean_v, on_epoch=True, logger=True)
+            
+            for k, v in val_metrics_4tb.items():
+                self.log(f'metrics_{valset_idx}/{k}', v, on_epoch=True, logger=True)
+
             # 3. Aggregate figures
-            # _figures = [o['figures'] for o in outputs]
-            # figures = {
-            #     k: flattenList(gather(flattenList([_me[k] for _me in _figures])))
-            #     for k in _figures[0]
-            # }
             aggregated_figures = defaultdict(list)
-            # validation_step から返された辞書のリスト (outputs) をループ
-            for output_dict in outputs:
-                # 各ステップの 'figures' 辞書を取得
+            for output_dict in outputs_set:
                 step_figures = output_dict.get('figures', {})
-                # 'figures' 辞書のキーと値 (Figureのリスト) をループ
                 for key, fig_list in step_figures.items():
-                    # 対応するキーのリストに Figure を追加 (extend)
-                    if fig_list: # 空リストは追加しない
+                    if fig_list:
                         aggregated_figures[key].extend(fig_list)
 
             figures = dict(aggregated_figures)
-            print(f"DEBUG VAL_EPOCH_END: Figures structure AFTER aggregation:\n{figures}")
             
-            # Log to tensorboard (rank 0 only)
+            # [FIX] Handle figure logging for both TensorBoard and Wandb
+            # [CRITICAL FIX] Rename variable 'logger' to 'pl_logger' to avoid shadowing loguru.logger
             if self.trainer.global_rank == 0:
-                # Loss scalars
-                for k, v in loss_scalars.items():
-                    mean_v = torch.stack(v).mean()
-                    self.logger.experiment.add_scalar(
-                        f'val_{valset_idx}/avg_{k}',
-                        mean_v,
-                        global_step=cur_epoch
-                    )
-                
-                # Metrics
-                for k, v in val_metrics_4tb.items():
-                    self.logger.experiment.add_scalar(
-                        f'metrics_{valset_idx}/{k}',
-                        v,
-                        global_step=cur_epoch
-                    )
-                
-                # Figures
                 for k, v in figures.items():
                     for plot_idx, fig in enumerate(v):
                         if fig is not None:
-                            # print(f"DEBUG: Adding figure for key='{k}', plot_idx={plot_idx}")
-                            # print(f"DEBUG: Type of fig: {type(fig)}")
-                            # if isinstance(fig, dict):
-                            #     print(f"DEBUG: Content of fig (dict): {fig}")
-                            self.logger.experiment.add_figure(
-                                f'val_match_{valset_idx}/{k}/pair-{plot_idx}',
-                                fig,
-                                cur_epoch,
-                                close=True
-                            )
+                            tag = f'val_match_{valset_idx}/{k}/pair-{plot_idx}'
+                            
+                            # Iterate over loggers
+                            for pl_logger in self.trainer.loggers:
+                                if isinstance(pl_logger, TensorBoardLogger):
+                                    pl_logger.experiment.add_figure(tag, fig, cur_epoch, close=True)
+                                elif isinstance(pl_logger, WandbLogger):
+                                    import wandb
+                                    pl_logger.experiment.log({tag: wandb.Image(fig)}, step=self.global_step)
                 
                 # Pretty print metrics
+                # Now 'logger' correctly refers to loguru's logger because it wasn't shadowed
                 logger.info(f'\nValidation set {valset_idx} metrics:')
                 logger.info('\n' + pprint.pformat(val_metrics_4tb))
             
@@ -836,6 +660,9 @@ class PL_ASMamba(pl.LightningModule):
                 f'auc@{thr}',
                 torch.tensor(np.mean(multi_val_metrics[f'auc@{thr}']))
             )
+        
+        # [FIX] Clear memory
+        self.validation_step_outputs.clear()
     
     def test_step(self, batch, batch_idx):
         """Test step with runtime profiling."""
@@ -876,13 +703,12 @@ class PL_ASMamba(pl.LightningModule):
             path = str(self.viz_path / f'test_{batch_idx}')
             make_matching_figures(batch, 'confidence', path=f'{path}_confidence.png')
             
-            # AS-Mamba specific visualizations
             if 'predict_flow' in batch:
                 make_flow_visualization(batch, block_idx=-1, path=f'{path}_flow.png')
             if 'adaptive_spans' in batch:
                 make_adaptive_span_visualization(batch, path=f'{path}_spans.png')
         
-        # Dump results for further analysis
+        # Dump results
         with self.profiler.profile("dump_results"):
             if self.dump_dir is not None:
                 bs = batch['imagec_0'].shape[0]
@@ -890,25 +716,21 @@ class PL_ASMamba(pl.LightningModule):
                 
                 for b_id in range(bs):
                     item = {}
-                    
-                    # Epipolar errors and precision
                     mask = batch['m_bids'] == b_id
-                    epi_errs = batch['epi_errs'][mask].cpu().numpy()
+                    # [FIX] Explicit float cast before numpy conversion
+                    epi_errs = batch['epi_errs'][mask].float().cpu().numpy()
                     correct_mask = epi_errs < 1e-4
                     
                     item['precision'] = np.mean(correct_mask) if len(correct_mask) > 0 else 0
                     item['n_correct'] = np.sum(correct_mask)
                     item['runtime'] = batch['runtime']
                     
-                    # Pose errors
                     for key in ['R_errs', 't_errs']:
                         item[key] = batch[key][b_id][0]
                     
-                    # AS-Mamba specific: flow errors
                     if 'flow_errors' in batch and b_id < len(batch['flow_errors']):
                         item['flow_error'] = batch['flow_errors'][b_id]
                     
-                    # Adaptive span statistics
                     if 'adaptive_span_stats' in batch and b_id < len(batch['adaptive_span_stats']):
                         item['span_stats'] = batch['adaptive_span_stats'][b_id]
                     
@@ -916,10 +738,16 @@ class PL_ASMamba(pl.LightningModule):
                 
                 ret_dict['dumps'] = dumps
         
+        # [FIX] Accumulate outputs
+        self.test_step_outputs.append(ret_dict)
         return ret_dict
     
-    def test_epoch_end(self, outputs):
+    def on_test_epoch_end(self):
         """Aggregate test results and save."""
+        outputs = self.test_step_outputs
+        if not outputs:
+            return
+
         # Aggregate metrics
         _metrics = [o['metrics'] for o in outputs]
         metrics = {
@@ -936,17 +764,17 @@ class PL_ASMamba(pl.LightningModule):
         
         # Rank 0: compute and log final metrics
         if self.trainer.global_rank == 0:
-
-            dataset_name = outputs[0].get('dataset_name', 'Unknown')
-        
+            dataset_name = outputs[0].get('dataset_name', 'Unknown') # Note: dataset_name might not be in all outputs, simplistic access
+            
+            # Fallback if dataset_name is not directly in output (it's in batch, but stripped here unless added to ret_dict)
+            # Assuming test sets are homogeneous
+            
             if 'HPatches' in str(dataset_name):
-                # Use HPatches-specific metrics
                 val_metrics_4tb = aggregate_metrics_hpatches(
                     metrics,
                     config=self.config
                 )
             else:
-                # Use standard metrics
                 val_metrics_4tb = aggregate_metrics_test(
                     metrics,
                     self.config.TRAINER.EPI_ERR_THR,
@@ -954,31 +782,19 @@ class PL_ASMamba(pl.LightningModule):
                 )
             
             logger.info('\n' + pprint.pformat(val_metrics_4tb))
-            # Print profiler summary
             print(self.profiler.summary())
-            
-            # Aggregate metrics
-            val_metrics_4tb = aggregate_metrics_test(
-                metrics,
-                self.config.TRAINER.EPI_ERR_THR,
-                config=self.config
-            )
             
             logger.info('\n' + '=' * 80)
             logger.info('AS-Mamba Test Results:')
             logger.info('=' * 80)
             logger.info('\n' + pprint.pformat(val_metrics_4tb))
             
-            # Runtime statistics
-            # n_test_pairs = len(outputs) * batch['imagec_0'].shape[0]
-            # avg_runtime = self.total_ms / n_test_pairs if n_test_pairs > 0 else 0
-            # logger.info(f'\nAverage matching time: {avg_runtime:.2f} ms per pair')
             print('Averaged Matching time over 1500 pairs: {:.2f} ms'.format(self.total_ms / 1500))
-            # logger.info('=' * 80)
-            logger.infor('\n' + 'Averaged Matching time over 1500 pairs: {:.2f} ms'.format(self.total_ms / 1500))
             
-            # Save results
             if self.dump_dir is not None:
                 save_path = Path(self.dump_dir) / 'AS_Mamba_pred_eval.npy'
                 np.save(save_path, dumps)
                 logger.info(f'Saved predictions to: {save_path}')
+        
+        # [FIX] Clear memory
+        self.test_step_outputs.clear()

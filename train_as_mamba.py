@@ -42,9 +42,10 @@ from loguru import logger as loguru_logger
 
 import pytorch_lightning as pl
 from pytorch_lightning.utilities import rank_zero_only
-from pytorch_lightning.loggers import TensorBoardLogger
+# [FIX] Import WandbLogger
+from pytorch_lightning.loggers import TensorBoardLogger, CSVLogger, WandbLogger
 from pytorch_lightning.callbacks import ModelCheckpoint, LearningRateMonitor
-from pytorch_lightning.plugins import DDPPlugin
+from pytorch_lightning.strategies import DDPStrategy
 
 from src.config.as_mamba_default import get_cfg_defaults
 from src.utils.misc import get_rank_zero_only_logger, setup_gpus
@@ -54,23 +55,6 @@ from src.lightning.lightning_as_mamba import PL_ASMamba
 
 
 loguru_logger = get_rank_zero_only_logger(loguru_logger)
-
-def train_step_with_memory_logging(self, batch, batch_idx):
-    if batch_idx % 10 == 0:
-        allocated = torch.cuda.memory_allocated() / 1024**3
-        reserved = torch.cuda.memory_reserved() / 1024**3
-        max_allocated = torch.cuda.max_memory_allocated() / 1024**3
-        
-        memory_stats = torch.cuda.memory_stats()
-        active_bytes = memory_stats["active_bytes.all.current"] / 1024**3
-        
-        loguru_logger.info(f"GPU Memory Stats [Step {self.global_step}]: "
-                   f"Allocated: {allocated:.2f} GB, "
-                   f"Reserved: {reserved:.2f} GB, "
-                   f"Max Allocated: {max_allocated:.2f} GB, "
-                   f"Active: {active_bytes:.2f} GB")
-        
-    return super().training_step(batch, batch_idx)
 
 def parse_args():
     parser = argparse.ArgumentParser(
@@ -134,9 +118,15 @@ def parse_args():
         '--debug', action='store_true',
         help='Enable debug mode (fast_dev_run)'
     )
-    
-    # Add PyTorch Lightning trainer arguments
-    parser = pl.Trainer.add_argparse_args(parser)
+
+    # Arguments previously added by add_argparse_args
+    parser.add_argument('--gpus', type=int, default=1, help='Number of GPUs')
+    parser.add_argument('--num_nodes', type=int, default=1, help='Number of nodes')
+    parser.add_argument('--max_epochs', type=int, default=30, help='Max epochs')
+    parser.add_argument('--limit_train_batches', type=float, default=1.0, help='Limit train batches')
+    parser.add_argument('--limit_val_batches', type=float, default=1.0, help='Limit val batches')
+    parser.add_argument('--check_val_every_n_epoch', type=int, default=1, help='Check val every n epoch')
+    parser.add_argument('--log_every_n_steps', type=int, default=50, help='Log every n steps')
     
     return parser.parse_args()
 
@@ -164,28 +154,6 @@ def main():
         loguru_logger.info("num_nodes not specified, defaulting to: 1")
     
     # Setup distributed training
-    # args.gpus = _n_gpus = setup_gpus(args.gpus)
-    # config.TRAINER.WORLD_SIZE = _n_gpus * args.num_nodes
-    # config.TRAINER.TRUE_BATCH_SIZE = config.TRAINER.WORLD_SIZE * args.batch_size
-    
-    # # Scale learning rate and warmup steps
-    # _scaling = config.TRAINER.TRUE_BATCH_SIZE / config.TRAINER.CANONICAL_BS
-    # args.gpus = _n_gpus = setup_gpus(args.gpus)
-    # config.TRAINER.WORLD_SIZE = _n_gpus * args.num_nodes
-    # config.TRAINER.TRUE_BATCH_SIZE = config.TRAINER.WORLD_SIZE * args.batch_size
-    
-    # # WORKAROUND: Ensure CANONICAL_BS has a valid default
-    # if not hasattr(config.TRAINER, 'CANONICAL_BS') or config.TRAINER.CANONICAL_BS <= 0:
-    #     loguru_logger.warning("⚠️  CANONICAL_BS not set or invalid, using default: 2")
-    #     config.TRAINER.CANONICAL_BS = 2
-    
-    # # Scale learning rate and warmup steps
-    # _scaling = config.TRAINER.TRUE_BATCH_SIZE / config.TRAINER.CANONICAL_BS
-    # config.TRAINER.SCALING = _scaling
-    # config.TRAINER.TRUE_LR = config.TRAINER.CANONICAL_LR * _scaling
-    # config.TRAINER.WARMUP_STEP = math.floor(config.TRAINER.WARMUP_STEP / _scaling)
-    
-    # Setup distributed training
     args.gpus = _n_gpus = setup_gpus(args.gpus)
     
     # Ensure num_nodes has a valid default
@@ -208,13 +176,13 @@ def main():
     
     # Validation
     if config.TRAINER.TRUE_BATCH_SIZE <= 0:
-        loguru_logger.error("❌ TRUE_BATCH_SIZE must be > 0")
+        loguru_logger.error(" TRUE_BATCH_SIZE must be > 0")
         loguru_logger.error(f"   Current value: {config.TRAINER.TRUE_BATCH_SIZE}")
         loguru_logger.error(f"   = WORLD_SIZE({config.TRAINER.WORLD_SIZE}) × batch_size({args.batch_size})")
         raise ValueError("Invalid TRUE_BATCH_SIZE")
     
     if config.TRAINER.CANONICAL_BS <= 0:
-        loguru_logger.error("❌ CANONICAL_BS must be > 0")
+        loguru_logger.error("CANONICAL_BS must be > 0")
         loguru_logger.error(f"   Current value: {config.TRAINER.CANONICAL_BS}")
         raise ValueError("Invalid CANONICAL_BS")
     
@@ -261,13 +229,28 @@ def main():
     data_module = MultiSceneDataModule(args, config)
     loguru_logger.info("DataModule initialized!")
     
-    # Setup TensorBoard logger
-    logger = TensorBoardLogger(
+    # Setup Loggers
+    # 1. TensorBoard (Standard)
+    tb_logger = TensorBoardLogger(
         save_dir='as_mamba_logs/',
         name=args.exp_name,
         default_hp_metric=False
     )
-    ckpt_dir = Path(logger.log_dir) / 'checkpoints'
+    # 2. CSV Logger
+    csv_logger = CSVLogger(
+        save_dir='as_mamba_logs/',
+        name=args.exp_name,
+        version=None 
+    )
+    # 3. Wandb Logger [NEW]
+    wandb_logger = WandbLogger(
+        project="AS-Mamba",
+        name=args.exp_name,
+        save_dir='as_mamba_logs/'
+    )
+    
+    # Use TB logger for checkpoint path
+    ckpt_dir = Path(tb_logger.log_dir) / 'checkpoints'
     
     # Setup callbacks
     callbacks = []
@@ -279,36 +262,40 @@ def main():
     # Model checkpoint
     if not args.disable_ckpt:
         ckpt_callback = ModelCheckpoint(
-            monitor='auc@10',
+            monitor='auc@10',      
             verbose=True,
-            save_top_k=3,
-            mode='max',
-            save_last=True,
+            save_top_k=3,          
+            mode='max',            
+            save_last=True,        
             dirpath=str(ckpt_dir),
-            filename='{epoch}-{auc@5:.3f}-{auc@10:.3f}-{auc@20:.3f}'
+            filename='{epoch}-{auc@5:.3f}-{auc@10:.3f}-{auc@20:.3f}',
         )
         callbacks.append(ckpt_callback)
         loguru_logger.info(f"Checkpoints will be saved to: {ckpt_dir}")
     
     # Initialize PyTorch Lightning trainer
-    trainer = pl.Trainer.from_argparse_args(
-        args,
-        plugins=DDPPlugin(
-            find_unused_parameters=True,
-            num_nodes=args.num_nodes,
-            sync_batchnorm=config.TRAINER.WORLD_SIZE > 0
-        ),
+    trainer = pl.Trainer(
+        accelerator="gpu",
+        devices=_n_gpus,
+        num_nodes=args.num_nodes,
+        strategy=DDPStrategy(find_unused_parameters=True),
         gradient_clip_val=config.TRAINER.GRADIENT_CLIPPING,
         callbacks=callbacks,
-        logger=logger,
+        # [FIX] Add wandb_logger to the list
+        logger=[tb_logger, csv_logger, wandb_logger],
         sync_batchnorm=config.TRAINER.WORLD_SIZE > 0,
-        replace_sampler_ddp=False,
-        reload_dataloaders_every_epoch=False,
-        weights_summary='full',
+        use_distributed_sampler=False,
+        reload_dataloaders_every_n_epochs=0,
+        enable_model_summary=True,
         profiler=profiler,
         fast_dev_run=args.debug,
-        precision=16,
-        accumulate_grad_batches=2
+        precision=32, 
+        accumulate_grad_batches=2,
+        max_epochs=args.max_epochs,
+        limit_train_batches=args.limit_train_batches,
+        limit_val_batches=args.limit_val_batches,
+        check_val_every_n_epoch=args.check_val_every_n_epoch,
+        log_every_n_steps=args.log_every_n_steps
     )
     
     loguru_logger.info("=" * 80)
